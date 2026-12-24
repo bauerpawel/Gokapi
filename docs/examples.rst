@@ -170,7 +170,7 @@ Keycloak
 ^^^^^^^^^^^^
 
 .. note::
-   This guide has been written for version 26.5.5
+   This guide has been written for version 26.8.2
 
 .. warning::
    In a previous version of this guide, the client mapping was for the predefined mapper "Group memberships", which in some cases always returned the value "admin". Please make sure that you are using a custom mapper, as described in :ref:`oidcconfig_keycloak_opt`
@@ -193,7 +193,7 @@ Creating the client
     * Set ``Client authentication`` to on
     * Only select ``Standard flow`` in ``Authentication flow``
     
-#. Click ``Next``, add your redirect URL, e.g. ``https://gokapi.website.com/oauth-callback`` and click ``Save``
+#. Click ``Next``, add your Valid redirect URIs (e.g. ``https://gokapi.website.com/oauth-callback``), your Valid post logout redirect URIs (e.g. ``https://gokapi.website.com/login``) and click ``Save``
 
 #. Click ``Credentials`` and note the ``Client Secret``
 
@@ -256,11 +256,6 @@ Gokapi Configuration
 |                           |                                                                       |                                            |
 |                           | automatically create a new account or restore a deleted one           |                                            |
 +---------------------------+-----------------------------------------------------------------------+--------------------------------------------+
-
-
-.. note::
-   Logout through the Gokapi interface will not be possible anymore, unless the user logs out their Keycloak account.
-   
 
 
 .. _oidcconfig_google:

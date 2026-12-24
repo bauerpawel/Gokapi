@@ -204,22 +204,22 @@ func apiModifyApiKey(w http.ResponseWriter, r requestParser, user models.User, _
 
 	switch request.Permission {
 	case models.ApiPermReplace:
-		if !apiKeyOwner.HasPermissionReplace() {
+		if !apiKeyOwner.HasPermissionReplace() || !user.HasPermissionReplace() {
 			sendError(w, http.StatusUnauthorized, errorcodes.NoPermission, "Insufficient user permission for owner to set this API permission")
 			return
 		}
 	case models.ApiPermManageUsers:
-		if !apiKeyOwner.HasPermissionManageUsers() {
+		if !apiKeyOwner.HasPermissionManageUsers() || !user.HasPermissionManageUsers() {
 			sendError(w, http.StatusUnauthorized, errorcodes.NoPermission, "Insufficient user permission for owner to set this API permission")
 			return
 		}
 	case models.ApiPermManageLogs:
-		if !apiKeyOwner.HasPermissionManageLogs() {
+		if !apiKeyOwner.HasPermissionManageLogs() || !user.HasPermissionManageLogs() {
 			sendError(w, http.StatusUnauthorized, errorcodes.NoPermission, "Insufficient user permission for owner to set this API permission")
 			return
 		}
 	case models.ApiPermManageFileRequests:
-		if !apiKeyOwner.HasPermissionCreateFileRequests() {
+		if !apiKeyOwner.HasPermissionCreateFileRequests() || !user.HasPermissionCreateFileRequests() {
 			sendError(w, http.StatusUnauthorized, errorcodes.NoPermission, "Insufficient user permission for owner to set this API permission")
 			return
 		}
@@ -449,6 +449,14 @@ func apiChunkUploadRequestAdd(w http.ResponseWriter, r requestParser, user model
 		sendError(w, status, errorCode, errorMsg)
 		return
 	}
+	maxUpload := getUploadRequestMaxSizeMb(fileRequest, user)
+	statusCode, errorCode, errString := processNewChunk(w, request, maxUpload, fileRequest.Id)
+	if statusCode != http.StatusOK {
+		sendError(w, statusCode, errorCode, errString)
+	}
+}
+
+func getUploadRequestMaxSizeMb(fileRequest models.FileRequest, user models.User) int {
 	maxUpload := configuration.Get().MaxFileSizeMB
 	if !user.IsAdmin() && configuration.GetEnvironment().MaxSizeGuestUploadMb != 0 {
 		maxUpload = min(maxUpload, configuration.GetEnvironment().MaxSizeGuestUploadMb)
@@ -456,10 +464,7 @@ func apiChunkUploadRequestAdd(w http.ResponseWriter, r requestParser, user model
 	if !fileRequest.IsUnlimitedSize() {
 		maxUpload = min(maxUpload, fileRequest.MaxSize)
 	}
-	statusCode, errorCode, errString := processNewChunk(w, request, maxUpload, fileRequest.Id)
-	if statusCode != http.StatusOK {
-		sendError(w, statusCode, errorCode, errString)
-	}
+	return maxUpload
 }
 
 func checkFileRequestAndApiKey(fileRequestId string, apiKey models.ApiKey) (models.FileRequest, bool, int, int, string) {
@@ -557,6 +562,12 @@ func apiChunkUploadRequestComplete(w http.ResponseWriter, r requestParser, user 
 	uploadParams := fileupload.CreateUploadConfig(0,
 		0, "", true, true,
 		false, request.FileSize, fileRequest.Id)
+
+	maxUpload := getUploadRequestMaxSizeMb(fileRequest, user)
+	if int64(maxUpload)*1024*1024 < uploadParams.RealSize {
+		sendError(w, http.StatusBadRequest, errorcodes.FileTooLarge, storage.ErrorFileTooLarge.Error())
+		return
+	}
 	if request.IsNonBlocking {
 		doNonBlockingPartCompleteChunk(nil, request.Uuid, request.FileHeader, user, uploadParams)
 		_, _ = io.WriteString(w, "{\"result\":\"OK\"}")
@@ -922,6 +933,10 @@ func apiModifyUser(w http.ResponseWriter, r requestParser, user models.User, _ m
 		sendError(w, http.StatusBadRequest, errorcodes.NoPermission, "Cannot grant rights the user does not have")
 		return
 	}
+	if !request.GrantPermission && !user.HasPermission(request.Permission) {
+		sendError(w, http.StatusBadRequest, errorcodes.NoPermission, "Cannot revoke rights the user does not have")
+		return
+	}
 	if request.GrantPermission && request.Permission == models.UserPermManageUsers && userEdit.UserLevel == models.UserLevelUser {
 		sendError(w, http.StatusBadRequest, errorcodes.ResourceCanNotBeEdited, "Cannot grant manage user permission to non-admin user")
 		return
@@ -937,7 +952,7 @@ func apiModifyUser(w http.ResponseWriter, r requestParser, user models.User, _ m
 	if userEdit.HasPermission(request.Permission) {
 		userEdit.RemovePermission(request.Permission)
 		database.SaveUser(userEdit, false)
-		updateApiKeyPermsOnUserPermChange(userEdit.Id, request.Permission)
+		updateApiKeyPermsOnUserPermChange(userEdit, request.Permission)
 	}
 }
 
@@ -970,13 +985,17 @@ func apiChangeUserRank(w http.ResponseWriter, r requestParser, user models.User,
 	userEdit.UserLevel = request.NewRank
 	switch request.NewRank {
 	case models.UserLevelAdmin:
-		userEdit.Permissions = models.UserPermissionAll
+		// Adds every permission the editing user has while keeping existing permissions
+		userEdit.Permissions |= user.Permissions
 	case models.UserLevelUser:
-		userEdit.Permissions = models.UserPermissionNone
-		updateApiKeyPermsOnUserPermChange(userEdit.Id, models.UserPermReplaceUploads)
-		updateApiKeyPermsOnUserPermChange(userEdit.Id, models.UserPermManageUsers)
-		updateApiKeyPermsOnUserPermChange(userEdit.Id, models.UserPermManageLogs)
-		updateApiKeyPermsOnUserPermChange(userEdit.Id, models.UserPermGuestUploads)
+		// Revokes all permissions that the editing user has as well and always remove ManageUsers permission
+		userEdit.Permissions &^= user.Permissions
+		userEdit.RemovePermission(models.UserPermManageUsers)
+
+		updateApiKeyPermsOnUserPermChange(userEdit, models.UserPermReplaceUploads)
+		updateApiKeyPermsOnUserPermChange(userEdit, models.UserPermManageUsers)
+		updateApiKeyPermsOnUserPermChange(userEdit, models.UserPermManageLogs)
+		updateApiKeyPermsOnUserPermChange(userEdit, models.UserPermGuestUploads)
 	default:
 		sendError(w, http.StatusBadRequest, errorcodes.InvalidUserInput, "invalid rank sent")
 		return
@@ -985,7 +1004,7 @@ func apiChangeUserRank(w http.ResponseWriter, r requestParser, user models.User,
 	database.SaveUser(userEdit, false)
 }
 
-func updateApiKeyPermsOnUserPermChange(userId int, userPerm models.UserPermission) {
+func updateApiKeyPermsOnUserPermChange(user models.User, userPerm models.UserPermission) {
 	var affectedPermission models.ApiPermission
 	switch userPerm {
 	case models.UserPermManageUsers:
@@ -999,8 +1018,11 @@ func updateApiKeyPermsOnUserPermChange(userId int, userPerm models.UserPermissio
 	default:
 		return
 	}
+	if user.HasPermission(userPerm) {
+		return
+	}
 	for _, apiKey := range database.GetAllApiKeys() {
-		if apiKey.UserId != userId {
+		if apiKey.UserId != user.Id {
 			continue
 		}
 		if apiKey.HasPermission(affectedPermission) {
@@ -1025,6 +1047,10 @@ func apiResetPassword(w http.ResponseWriter, r requestParser, user models.User, 
 	}
 	if userToEdit.IsSameUser(user.Id) {
 		sendError(w, http.StatusBadRequest, errorcodes.ResourceCanNotBeEdited, "Cannot reset password of yourself")
+		return
+	}
+	if !user.HasAllPermissionsOf(userToEdit) {
+		sendError(w, http.StatusBadRequest, errorcodes.ResourceCanNotBeEdited, "Cannot reset password of user with more permissions")
 		return
 	}
 	userToEdit.ResetPassword = true
@@ -1060,6 +1086,14 @@ func apiDeleteUser(w http.ResponseWriter, r requestParser, user models.User, _ m
 		sendError(w, http.StatusBadRequest, errorcodes.ResourceCanNotBeEdited, "Cannot delete yourself")
 		return
 	}
+	if !user.HasPermissionDeleteOtherUploads() {
+		uploadCounts := storage.GetUploadCounts()
+		if uploadCounts[userToDelete.Id] > 0 {
+			sendError(w, http.StatusUnauthorized, errorcodes.NoPermission, "Cannot delete users with uploads without permission to delete files of other users")
+			return
+		}
+	}
+
 	logging.LogUserDeletion(userToDelete, user)
 
 	database.DeleteAllSessionsByUser(userToDelete.Id)
@@ -1302,10 +1336,13 @@ func apiURequestSave(w http.ResponseWriter, r requestParser, user models.User, _
 	_, _ = w.Write(result)
 }
 
-func apiUploadRequestList(w http.ResponseWriter, _ requestParser, user models.User, _ models.ApiKey) {
+func apiUploadRequestList(w http.ResponseWriter, _ requestParser, user models.User, apiKey models.ApiKey) {
 	userRequests := make([]models.FileRequest, 0)
 	for _, request := range filerequest.GetAll() {
 		if request.UserId == user.Id || user.HasPermission(models.UserPermListOtherUploads) {
+			if shouldRedactApiKey(request, user, apiKey) {
+				request.ApiKey = ""
+			}
 			userRequests = append(userRequests, request)
 		}
 	}
@@ -1314,7 +1351,18 @@ func apiUploadRequestList(w http.ResponseWriter, _ requestParser, user models.Us
 	_, _ = w.Write(result)
 }
 
-func apiUploadRequestListSingle(w http.ResponseWriter, r requestParser, user models.User, _ models.ApiKey) {
+// shouldRedactApiKey checks if the API key for public file requests should be blanked
+func shouldRedactApiKey(fileRequest models.FileRequest, user models.User, apiKey models.ApiKey) bool {
+	if !apiKey.HasPermission(models.ApiPermEdit) {
+		return true
+	}
+	if fileRequest.UserId != user.Id && !user.HasPermission(models.UserPermEditOtherUploads) {
+		return true
+	}
+	return false
+}
+
+func apiUploadRequestListSingle(w http.ResponseWriter, r requestParser, user models.User, apiKey models.ApiKey) {
 	request, ok := r.(*paramURequestListSingle)
 	if !ok {
 		panic("invalid parameter passed")
@@ -1328,6 +1376,9 @@ func apiUploadRequestListSingle(w http.ResponseWriter, r requestParser, user mod
 	if uploadRequest.UserId != user.Id && !user.HasPermission(models.UserPermListOtherUploads) {
 		sendError(w, http.StatusUnauthorized, errorcodes.NoPermission, "No permission to show this upload request")
 		return
+	}
+	if shouldRedactApiKey(uploadRequest, user, apiKey) {
+		uploadRequest.ApiKey = ""
 	}
 	result, err := json.Marshal(uploadRequest)
 	helper.Check(err)
